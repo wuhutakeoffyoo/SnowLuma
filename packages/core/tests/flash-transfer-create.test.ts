@@ -101,12 +101,20 @@ function mainSlices(calls: FlashSliceUploadBody[]): FlashSliceUploadBody[] {
     return calls.filter((c) => c.appid === 14901);
 }
 
+const SERVER_FILE_REF = Uint8Array.from([1, 2, 3, 4]);
+
 function stubOidb(): void {
     vi.spyOn(ApplyFileset, 'invoke').mockResolvedValue({ filesetUuid: FILESET });
     vi.spyOn(CommitFile, 'invoke').mockResolvedValue({});
     vi.spyOn(CompleteFileset, 'invoke').mockResolvedValue(undefined);
-    vi.spyOn(PrepareUpload, 'invoke').mockResolvedValue('rkey-main');
-    vi.spyOn(ApplyUpload, 'invoke').mockResolvedValue(undefined);
+    vi.spyOn(PrepareUpload, 'invoke').mockResolvedValue({
+        rkey: 'rkey-main',
+        fileId: 'srv-file-id',
+        storeId: 1,
+        uploadTime: 1798396409,
+        ttl: 1209599,
+    });
+    vi.spyOn(ApplyUpload, 'invoke').mockResolvedValue(SERVER_FILE_REF);
     vi.spyOn(SetFilesetStatus, 'invoke').mockResolvedValue(undefined);
 }
 
@@ -135,9 +143,19 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
             expect.objectContaining({
                 fileName: 'clip.mp4',
                 origName: 'clip.mp4',
+                fileCount: 1,
                 fileSize: 200,
-                typeCode: 7,
+                typeCode: 10,
                 uploader: { uin: '10001', nickname: 'self-nick', uid: 'self-uid' },
+            }),
+        );
+        expect(ApplyUpload.invoke).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({
+                fileId: 'srv-file-id',
+                storeId: 1,
+                uploadTime: 1798396409,
+                ttl: 1209599,
             }),
         );
         expect(CommitFile.invoke).toHaveBeenCalledWith(
@@ -161,6 +179,10 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
         const uploaded = mainSlices(slices);
         expect(uploaded).toHaveLength(1);
         expect(uploaded[0]!.payload?.rkey).toBe('rkey-main');
+        expect(uploaded[0]!.payload?.field100).toBe(5);
+        expect(
+            Buffer.from(uploaded[0]!.payload!.fileRef!).equals(Buffer.from(SERVER_FILE_REF)),
+        ).toBe(true);
         expect(uploaded[0]!.payload?.start).toBe(0);
         expect(uploaded[0]!.payload?.end).toBe(199);
         expect(Buffer.from(uploaded[0]!.payload!.chunk!).equals(Buffer.from(bytes))).toBe(true);
@@ -230,9 +252,13 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
 
     it('skips sliceupload when prepare-upload reports a seconds-pass', async () => {
         const file = writeSrc('hit.mp4', synth(80, 11));
-        vi.mocked(PrepareUpload.invoke).mockImplementation(async (_ctx, p) =>
-            p.thumbType ? 'thumb-rkey' : null,
-        );
+        vi.mocked(PrepareUpload.invoke).mockImplementation(async (_ctx, p) => ({
+            rkey: p.thumbType ? 'thumb-rkey' : null,
+            fileId: 'srv-file-id-hit',
+            storeId: 1,
+            uploadTime: 1798396409,
+            ttl: 1209599,
+        }));
         const slices = installSliceuploadOk();
 
         await api().createFlashTask(file);
@@ -241,6 +267,7 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
             expect.anything(),
             expect.objectContaining({
                 fileName: 'hit.mp4',
+                fileId: 'srv-file-id-hit',
             }),
         );
         expect(SetFilesetStatus.invoke).toHaveBeenCalled();
@@ -256,7 +283,8 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
             expect.anything(),
             expect.objectContaining({
                 fileName: 'shot.png',
-                typeCode: 7,
+                fileCount: 1,
+                typeCode: 10,
             }),
         );
         expect(CommitFile.invoke).toHaveBeenCalledWith(
@@ -323,7 +351,9 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
             expect.anything(),
             expect.objectContaining({
                 fileName: 'a.mp4等2个文件',
+                fileCount: 2,
                 fileSize: 120,
+                typeCode: 10,
             }),
         );
         const commit = vi.mocked(CommitFile.invoke).mock.calls[0]![1];
@@ -431,7 +461,9 @@ describe('FlashTransferApi.createFlashTask — disk streaming (#359)', () => {
             expect.anything(),
             expect.objectContaining({
                 fileName: 'a.mp4等2个文件',
+                fileCount: 2,
                 fileSize: 120,
+                typeCode: 10,
             }),
         );
         const commit = vi.mocked(CommitFile.invoke).mock.calls[0]![1];

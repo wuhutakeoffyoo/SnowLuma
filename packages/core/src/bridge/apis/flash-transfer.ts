@@ -10,7 +10,10 @@ import { GetDownloadUrl } from '@snowluma/protocol/oidb-services/flash-transfer/
 import { GetFlashDownload } from '@snowluma/protocol/oidb-services/flash-transfer/get-flash-download';
 import { DeleteFlashFile } from '@snowluma/protocol/oidb-services/flash-transfer/delete-file';
 import { RenameFlashFile } from '@snowluma/protocol/oidb-services/flash-transfer/rename-file';
-import { ApplyFileset } from '@snowluma/protocol/oidb-services/flash-transfer/apply-fileset';
+import {
+    ApplyFileset,
+    FLASH_UPLOAD_SCENE_AIO_FILE_SELECTOR,
+} from '@snowluma/protocol/oidb-services/flash-transfer/apply-fileset';
 import { CommitFile } from '@snowluma/protocol/oidb-services/flash-transfer/commit-file';
 import { CompleteFileset } from '@snowluma/protocol/oidb-services/flash-transfer/complete-fileset';
 import { SetFilesetStatus } from '@snowluma/protocol/oidb-services/flash-transfer/set-status';
@@ -33,11 +36,12 @@ import type {
     FlashSliceUploadResp,
     FlashFileId,
 } from '@snowluma/proto-defs/oidb-actions/flash-transfer';
+import { execFile } from 'node:child_process';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
-import { deflateSync } from 'node:zlib';
 
 const FLASH_SLICE_SIZE = 1024 * 1024;
+let flashSliceSeq = 1;
 
 const FLASH_IMAGE_EXT = new Set([
     'jpg',
@@ -390,79 +394,206 @@ async function readSharePage(response: Response): Promise<string> {
     }
 }
 
-// 手写 PNG 编码（zlib 压缩，避免引入图像库）。缩略图用随机纯色，每次 SHA1 不同，
-// 避免命中服务端秒传缓存。
-const CRC_TABLE: Uint32Array = (() => {
-    const table = new Uint32Array(256);
+const REAL_THUMB_PY_SCRIPT = [
+    'import sys, io, json, base64',
+    'from PIL import Image, ImageOps',
+    'src_path, thumb_type = sys.argv[1], sys.argv[2]',
+    'im = ImageOps.exif_transpose(Image.open(src_path))',
+    "if thumb_type == 'jpg':",
+    "    if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):",
+    "        rgba = im.convert('RGBA')",
+    "        bg = Image.new('RGB', rgba.size, (255, 255, 255))",
+    '        bg.paste(rgba, mask=rgba.split()[3])',
+    '        im = bg',
+    '    else:',
+    "        im = im.convert('RGB')",
+    'else:',
+    "    if im.mode not in ('RGB', 'RGBA'):",
+    "        im = im.convert('RGBA' if 'A' in im.mode else 'RGB')",
+    'im.thumbnail((512, 512))',
+    'w, h = im.size',
+    'if w < 16 or h < 16:',
+    '    s = max(16 / max(w, 1), 16 / max(h, 1))',
+    '    im = im.resize((max(16, int(round(w * s))), max(16, int(round(h * s)))))',
+    '    w, h = im.size',
+    'buf = io.BytesIO()',
+    "if thumb_type == 'jpg':",
+    "    im.save(buf, format='JPEG', quality=82)",
+    'else:',
+    "    im.save(buf, format='PNG')",
+    "print(json.dumps({'w': w, 'h': h, 'b64': base64.b64encode(buf.getvalue()).decode('ascii')}))",
+].join('\n');
 
-    for (let n = 0; n < 256; n++) {
-        let c = n;
-
-        for (let k = 0; k < 8; k++) {
-            c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        }
-
-        table[n] = c >>> 0;
-    }
-
-    return table;
-})();
-
-function crc32(buf: Buffer): number {
-    let c = 0xffffffff;
-
-    for (let i = 0; i < buf.length; i++) {
-        c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-    }
-
-    return (c ^ 0xffffffff) >>> 0;
+interface GeneratedThumb {
+    bytes: Buffer;
+    width: number;
+    height: number;
 }
 
-function pngChunk(type: string, data: Buffer): Buffer {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const typeBuf = Buffer.from(type, 'ascii');
-    const crc = crc32(Buffer.concat([typeBuf, data]));
-    const crcBuf = Buffer.alloc(4);
-    crcBuf.writeUInt32BE(crc, 0);
-    return Buffer.concat([len, typeBuf, data, crcBuf]);
+function parsePngDimensions(buf: Buffer): { width: number; height: number } | null {
+    if (buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47) {
+        return null;
+    }
+
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width >= 16 && height >= 16 ? { width, height } : null;
 }
 
-/** 生成 width×height 随机纯色 PNG（8-bit RGB）。每次随机颜色，SHA1 不同以避免秒传。 */
-function generatePng(width: number, height: number): Buffer {
-    const r = Math.floor(Math.random() * 256);
-    const g = Math.floor(Math.random() * 256);
-    const b = Math.floor(Math.random() * 256);
-    const rowLen = 1 + width * 3;
-    const raw = Buffer.alloc(rowLen * height);
+function parseJpegDimensions(buf: Buffer): { width: number; height: number } | null {
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+        return null;
+    }
 
-    for (let y = 0; y < height; y++) {
-        const off = y * rowLen;
-        raw[off] = 0; // filter none
+    let i = 2;
 
-        for (let x = 0; x < width; x++) {
-            raw[off + 1 + x * 3] = r;
-            raw[off + 1 + x * 3 + 1] = g;
-            raw[off + 1 + x * 3 + 2] = b;
+    while (i + 3 < buf.length) {
+        if (buf[i] !== 0xff) {
+            break;
+        }
+
+        const marker = buf[i + 1]!;
+        i += 2;
+
+        if (marker === 0xd8 || marker === 0xd9) {
+            continue;
+        }
+
+        if (i + 2 > buf.length) {
+            break;
+        }
+
+        const segLen = buf.readUInt16BE(i);
+
+        if (
+            (marker >= 0xc0 && marker <= 0xc3) ||
+            (marker >= 0xc5 && marker <= 0xc7) ||
+            (marker >= 0xc9 && marker <= 0xcb) ||
+            (marker >= 0xcd && marker <= 0xcf)
+        ) {
+            if (i + 7 <= buf.length) {
+                const height = buf.readUInt16BE(i + 3);
+                const width = buf.readUInt16BE(i + 5);
+                return width >= 16 && height >= 16 ? { width, height } : null;
+            }
+
+            break;
+        }
+
+        i += segLen;
+    }
+
+    return null;
+}
+
+function runExecFile(
+    cmd: string,
+    args: string[],
+    encoding: 'utf8' | 'buffer',
+): Promise<string | Buffer> {
+    return new Promise((resolve, reject) => {
+        execFile(
+            cmd,
+            args,
+            {
+                timeout: 15_000,
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+                encoding,
+                env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+            },
+            (err, stdout) => {
+                if (err) {
+                    reject(err);
+                    return;
+                }
+
+                resolve(stdout);
+            },
+        );
+    });
+}
+
+async function generateThumbWithFfmpeg(
+    filePath: string,
+    thumbType: 'png' | 'jpg',
+): Promise<GeneratedThumb | null> {
+    const codec = thumbType === 'jpg' ? 'mjpeg' : 'png';
+    const raw = await runExecFile(
+        'ffmpeg',
+        [
+            '-v',
+            'error',
+            '-y',
+            '-i',
+            filePath,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=min(512\\,iw):-2',
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            codec,
+            '-',
+        ],
+        'buffer',
+    );
+    const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const dims = thumbType === 'jpg' ? parseJpegDimensions(bytes) : parsePngDimensions(bytes);
+
+    if (!dims) {
+        return null;
+    }
+
+    return { bytes, width: dims.width, height: dims.height };
+}
+
+/** 从真实图片或视频生成缩略图（≤512 px）；非媒体文件或缺少可选工具时返回 null，不伪造纯色图。 */
+async function generateRealThumb(
+    filePath: string | undefined,
+    formatCode: number,
+    thumbType: 'png' | 'jpg',
+): Promise<GeneratedThumb | null> {
+    if (!filePath || (formatCode !== 26 && formatCode !== 2)) {
+        return null;
+    }
+
+    if (formatCode === 26) {
+        const candidates =
+            process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+
+        for (const py of candidates) {
+            try {
+                const out = await runExecFile(
+                    py,
+                    ['-c', REAL_THUMB_PY_SCRIPT, filePath, thumbType],
+                    'utf8',
+                );
+                const parsed = JSON.parse(String(out).trim()) as {
+                    w?: number;
+                    h?: number;
+                    b64?: string;
+                };
+
+                if (parsed.b64 && parsed.w && parsed.h) {
+                    return {
+                        bytes: Buffer.from(parsed.b64, 'base64'),
+                        width: parsed.w,
+                        height: parsed.h,
+                    };
+                }
+            } catch {
+                // 尝试下一个 Python 可执行文件或回退 ffmpeg
+            }
         }
     }
 
-    const compressed = deflateSync(raw);
-    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(width, 0);
-    ihdr.writeUInt32BE(height, 4);
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // color type RGB
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
-    return Buffer.concat([
-        sig,
-        pngChunk('IHDR', ihdr),
-        pngChunk('IDAT', compressed),
-        pngChunk('IEND', Buffer.alloc(0)),
-    ]);
+    try {
+        return await generateThumbWithFfmpeg(filePath, thumbType);
+    } catch {
+        return null;
+    }
 }
 
 export class FlashTransferApi {
@@ -748,10 +879,9 @@ export class FlashTransferApi {
             }
 
             // 申请 fileset。fileName 是卡片/面板上的 fileset 标题；各文件真实名走 commit。
-            // 未指定 name 时，多文件用「<首文件名>等N个文件」、fileSize 用总和，
+            // 未指定 name 时，多文件用「<首文件名>等N个文件」、fileSize 用总和、fileCount 用文件数，
             // 服务端据此判定 fileset 为多文件，commit 的后续 entry 才会被计入。
             const first = items[0];
-            const { typeCode } = FlashTransferApi.fileTypeCode(first.fileName);
             const isMulti = items.length > 1;
             const filesetName =
                 name?.trim() ||
@@ -760,8 +890,9 @@ export class FlashTransferApi {
             const apply = await ApplyFileset.invoke(this.ctx, {
                 fileName: filesetName,
                 origName: filesetName,
+                fileCount: items.length,
                 fileSize: totalSize,
-                typeCode,
+                typeCode: FLASH_UPLOAD_SCENE_AIO_FILE_SELECTOR,
                 uploader,
             });
             const filesetUuid = apply.filesetUuid;
@@ -781,12 +912,27 @@ export class FlashTransferApi {
             }));
             await CommitFile.invoke(this.ctx, { filesetUuid, entries: commitEntries });
             await CompleteFileset.invoke(this.ctx, { filesetUuid });
-            // 两阶段上传：先全部 prepare+apply 注册 fileId，再全部 sliceupload 落盘。
+            // 先上传文件集封面（14903 PNG），确保对端收到消息卡片时已有封面
+            const coverItem = items.find((it) => it.formatCode === 26 || it.formatCode === 2);
+
+            if (_thumbPath || coverItem) {
+                await this.uploadThumbnail(
+                    filesetUuid,
+                    (coverItem ?? items[0]).fileUuid,
+                    'png',
+                    items.length + 1,
+                    _thumbPath ? 26 : coverItem!.formatCode,
+                    _thumbPath || coverItem!.filePath,
+                );
+            }
+
+            // 两阶段上传：先全部 prepare+apply 注册服务端 fileId，再全部 sliceupload 落盘。
             const prepared: {
                 it: StagedFlashItem;
                 rkey: string;
                 sha1StateV: Uint8Array[];
                 sliceCount: number;
+                fileRef: Uint8Array | null;
             }[] = [];
 
             for (const it of items) {
@@ -806,12 +952,26 @@ export class FlashTransferApi {
                     p.sha1StateV,
                     p.sliceCount,
                     p.it.fileName,
+                    p.fileRef,
                 );
             }
 
-            // fileset 级缩略图（序号在主文件之后递增），主文件下载入口需要缩略图关联
-            await this.uploadThumbnail(filesetUuid, items[0].fileUuid, 'png', items.length + 1);
-            await this.uploadThumbnail(filesetUuid, items[0].fileUuid, 'jpg', items.length + 2);
+            // 逐个媒体文件上传真实预览图（14902 JPEG，序号接在封面之后）
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i]!;
+
+                if (it.formatCode === 26 || it.formatCode === 2) {
+                    await this.uploadThumbnail(
+                        filesetUuid,
+                        it.fileUuid,
+                        'jpg',
+                        items.length + 2 + i,
+                        it.formatCode,
+                        it.filePath,
+                    );
+                }
+            }
+
             await SetFilesetStatus.invoke(this.ctx, { filesetUuid });
             return { filesetId: filesetUuid };
         } finally {
@@ -820,18 +980,23 @@ export class FlashTransferApi {
     }
 
     /**
-     * 阶段1：流式哈希 + prepare（拿 rkey）+ apply（注册 fileId）。
+     * 阶段1：流式哈希 + prepare（拿 rkey + 服务端 fileId/storeId/uploadTime/ttl）+ apply（返回规范化 fileRef）。
      * 秒传时 prepare 不回 rkey，仍必须 apply，否则 fileset 会一直停在等待上传；
      * 返回 null 只表示调用方跳过 sliceupload。
      */
     private async prepareAndApply(
         filesetUuid: string,
         it: StagedFlashItem,
-    ): Promise<{ rkey: string; sha1StateV: Uint8Array[]; sliceCount: number } | null> {
+    ): Promise<{
+        rkey: string;
+        sha1StateV: Uint8Array[];
+        sliceCount: number;
+        fileRef: Uint8Array | null;
+    } | null> {
         const hashes = await hashFlashFileStreaming(it.filePath);
         await assertUnchanged(it.filePath, it.guardStat);
 
-        const rkey = await PrepareUpload.invoke(this.ctx, {
+        const prep = await PrepareUpload.invoke(this.ctx, {
             filesetUuid,
             fileUuid: it.fileUuid,
             fileName: it.fileName,
@@ -840,8 +1005,8 @@ export class FlashTransferApi {
             fileIndex: it.fileIndex,
             formatCode: it.formatCode,
         });
-        const fileId = FlashTransferApi.buildFileId(hashes.sha1, it.fileSize);
-        await ApplyUpload.invoke(this.ctx, {
+        const fileId = prep.fileId || FlashTransferApi.buildFileId(hashes.sha1, it.fileSize);
+        const fileRef = await ApplyUpload.invoke(this.ctx, {
             filesetUuid,
             fileUuid: it.fileUuid,
             fileId,
@@ -851,13 +1016,21 @@ export class FlashTransferApi {
             sha1: hashes.sha1Hex,
             fileIndex: it.fileIndex,
             formatCode: it.formatCode,
+            storeId: prep.storeId ?? undefined,
+            uploadTime: prep.uploadTime ?? undefined,
+            ttl: prep.ttl ?? undefined,
         });
 
-        if (rkey === null) {
+        if (prep.rkey === null) {
             return null;
         }
 
-        return { rkey, sha1StateV: hashes.sha1StateV, sliceCount: hashes.sliceCount };
+        return {
+            rkey: prep.rkey,
+            sha1StateV: hashes.sha1StateV,
+            sliceCount: hashes.sliceCount,
+            fileRef,
+        };
     }
 
     /**
@@ -870,6 +1043,7 @@ export class FlashTransferApi {
         sha1StateV: Uint8Array[],
         sliceCount: number,
         fileName: string,
+        fileRef: Uint8Array | null = null,
     ): Promise<void> {
         const src = await FileChunkSource.open(filePath, fileSize);
 
@@ -884,7 +1058,7 @@ export class FlashTransferApi {
                 const body: FlashSliceUploadBody = {
                     field1: 0,
                     appid: 14901,
-                    field3: 2,
+                    field3: flashSliceSeq++,
                     payload: {
                         field1: {},
                         rkey,
@@ -893,6 +1067,8 @@ export class FlashTransferApi {
                         sha1: chunkSha1,
                         sha1StateV: { state: sha1StateV.map((s) => new Uint8Array(s)) },
                         chunk: new Uint8Array(chunk),
+                        field100: 5,
+                        ...(fileRef ? { fileRef } : {}),
                     },
                 };
                 const bodyBytes = protobuf_encode<FlashSliceUploadBody>(body);
@@ -936,31 +1112,34 @@ export class FlashTransferApi {
     }
 
     /**
-     * 上传占位缩略图（png+jpg）。主文件上传后调用——主文件下载入口（0x93d3 的下载
-     * fileId）需要缩略图关联才会被服务端填充，不传缩略图时 bot 自身上传的 fileset
-     * 无法被 download_fileset 解析。缩略图用随机纯色 PNG，无需 ffmpeg/sharp。
-     * fileIndex 为缩略图在 fileset 内的序号（主文件之后递增），与 commit f6 对齐。
+     * 上传真实封面（png, appid=14903）或单文件预览（jpg, appid=14902）。
+     * 使用服务端在 PrepareUpload 响应里签发的 fileId/storeId/uploadTime/ttl，
+     * 并在 sliceupload 时原样回传 ApplyUpload 响应 f12.f1 的 fileRef。
+     * 非媒体文件或无法生成真实缩略图时直接跳过，不上传纯色占位图。
      */
     private async uploadThumbnail(
         filesetUuid: string,
         mainFileUuid: string,
         thumbType: 'png' | 'jpg',
         fileIndex: number,
+        sourceFormatCode: number = 26,
+        sourceFilePath?: string,
     ): Promise<void> {
-        // 526x360 是 QQ 客户端缩略图尺寸；1x1 会被服务端拒（HTTP 400，宽高太小）。
-        const width = 526,
-            height = 360;
-        const thumbBytes = generatePng(width, height); // 随机纯色，SHA1 不同避免秒传
+        const real = await generateRealThumb(sourceFilePath, sourceFormatCode, thumbType);
+
+        if (!real) {
+            return;
+        }
+
+        const { width, height, bytes: thumbBytes } = real;
         const appid = thumbType === 'png' ? 14903 : 14902; // png=14903, jpg=14902
         const fileUuid = thumbType === 'png' ? randomUUID() : mainFileUuid; // png 独立，jpg 挂主文件
-        const fileName =
-            thumbType === 'png'
-                ? `${randomUUID().slice(0, 8)}_one.png`
-                : `${createHash('md5').update(thumbBytes).digest('hex').slice(0, 32)}.jpg`;
         const hashes = computeHashes(new Uint8Array(thumbBytes));
+        const fileName =
+            thumbType === 'png' ? `${randomUUID().slice(0, 8)}_one.png` : `${hashes.md5Hex}.jpg`;
         const fileSize = thumbBytes.length;
-        const thumbFormatCode = thumbType === 'png' ? 26 : 2; // png缩略图=26, jpg缩略图=2
-        const rkey = await PrepareUpload.invoke(this.ctx, {
+        const thumbFormatCode = thumbType === 'png' ? 26 : sourceFormatCode;
+        const prep = await PrepareUpload.invoke(this.ctx, {
             filesetUuid,
             fileUuid,
             fileName,
@@ -972,8 +1151,8 @@ export class FlashTransferApi {
             width,
             height,
         });
-        const fileId = FlashTransferApi.buildFileId(hashes.sha1, fileSize, appid);
-        await ApplyUpload.invoke(this.ctx, {
+        const fileId = prep.fileId || FlashTransferApi.buildFileId(hashes.sha1, fileSize, appid);
+        const fileRef = await ApplyUpload.invoke(this.ctx, {
             filesetUuid,
             fileUuid,
             fileId,
@@ -986,9 +1165,12 @@ export class FlashTransferApi {
             thumbType,
             width,
             height,
+            storeId: prep.storeId ?? undefined,
+            uploadTime: prep.uploadTime ?? undefined,
+            ttl: prep.ttl ?? undefined,
         });
 
-        if (rkey === null) {
+        if (prep.rkey === null) {
             return;
         }
 
@@ -997,15 +1179,17 @@ export class FlashTransferApi {
         const body: FlashSliceUploadBody = {
             field1: 0,
             appid,
-            field3: 2,
+            field3: flashSliceSeq++,
             payload: {
                 field1: {},
-                rkey,
+                rkey: prep.rkey,
                 start: 0,
                 end: fileSize - 1,
                 sha1: new Uint8Array(hashes.sha1),
                 sha1StateV: { state: sha1StateV.map((s) => new Uint8Array(s)) },
                 chunk: new Uint8Array(thumbBytes),
+                field100: 5,
+                ...(fileRef ? { fileRef } : {}),
             },
         };
         const bodyBytes = protobuf_encode<FlashSliceUploadBody>(body);

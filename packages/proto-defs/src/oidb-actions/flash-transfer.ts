@@ -161,6 +161,12 @@ export interface FlashUploader {
     field4?: pb<4, FlashEmpty>;
 }
 
+/** 0x93cf 请求 f2.f24 — 扩展信息（实机为空字段）。 */
+export interface FlashUploadFileInfo24 {
+    field2?: pb_optional<2, uint_32>;
+    field3?: pb_optional<3, string>;
+}
+
 /** 0x93cf 请求 f2 — 文件信息。 */
 export interface FlashUploadFileInfo {
     fileName?: pb<2, string>;
@@ -169,16 +175,20 @@ export interface FlashUploadFileInfo {
     fileSize?: pb<5, uint_64>;
     uploader?: pb<10, FlashUploader>;
     field16?: pb<16, uint_32>;
-    field20?: pb<20, uint_32>;
-    field21?: pb<21, uint_32>;
+    field20?: pb_optional<20, uint_32>;
+    field21?: pb_optional<21, uint_32>;
+    field23?: pb_optional<23, uint_32>;
+    field24?: pb<24, FlashUploadFileInfo24>;
 }
 
 export interface FlashApplyFilesetReq {
     field1?: pb<1, uint_32>; // 1
     fileInfo?: pb<2, FlashUploadFileInfo>;
-    /** 文件类型码：rar=2, png/mp4=7（按扩展名映射，FlashTransferApi.fileTypeCode）。 */
+    /** 上传场景码（PC QQ AIO 文件选择器为 10）。 */
     typeCode?: pb<3, uint_32>;
-    field12?: pb<12, uint_32>; // 1
+    /** 文件集有效期（秒，默认 1209600 = 14 天）。 */
+    validitySeconds?: pb_optional<4, uint_32>;
+    field12?: pb<12, uint_32>; // legacy
 }
 export interface FlashApplyFilesetResp {
     filesetUuid?: pb<1, string>;
@@ -262,6 +272,8 @@ export interface FlashSlicePayload {
     sha1?: pb<5, bytes>; // 当前片 SHA1
     sha1StateV?: pb<6, FlashSha1StateV>;
     chunk?: pb<7, bytes>; // 本片文件字节
+    field100?: pb<100, uint_32>; // 实机固定为 5
+    fileRef?: pb<101, bytes>; // 0x12a9_103 响应 f12.f1 规范化后的 filesetWrap 原始字节
 }
 
 /** sliceupload HTTP body — POST multimedia.qfile.qq.com/sliceupload。 */
@@ -355,11 +367,18 @@ export interface FlashApplyUploadWrapper {
     field6?: pb_optional<6, uint_32>;
 }
 
+/** f12.f4 — 固定 {f1:0, f2:{}}（实机抓包）。 */
+export interface FlashApplyPayloadF4 {
+    field1?: pb_optional<1, uint_32>;
+    field2?: pb<2, FlashEmpty>;
+}
+
 /** 0x12a9 f12 — apply-upload payload。 */
 export interface FlashApplyUploadPayload {
     wrapper?: pb<1, FlashApplyUploadWrapper>;
     flag2?: pb<2, FlashApplyFlag2>; // {f1:2}
     field3?: pb<3, FlashApplyPayloadField3>; // {f1:0,f2:0,f3:0,f4:{}}
+    field4?: pb<4, FlashApplyPayloadF4>; // {f1:0,f2:{}}（可选以兼容历史 byte-oracle 抓包）
     filesetWrap?: pb<10, FlashApplyFilesetWrap>;
 }
 export interface FlashApplyFlag2 {
@@ -389,17 +408,37 @@ export interface FlashApplyUploadReq {
     payload?: pb<12, FlashApplyUploadPayload>;
 }
 
-/** 0x12a9 apply-upload 响应 — rkey 在 f2。 */
+/** sub=103 响应 payload（f12）。f1 是服务端规范化后的 filesetWrap 原始子消息字节。 */
+export interface FlashApplyUploadRespPayload {
+    filesetWrap?: pb<1, bytes>;
+}
+
+/** 0x12a9 apply-upload 响应 — rkey 在 f2，规范化 filesetWrap 在 f12.f1。 */
 export interface FlashApplyUploadResp {
     head?: pb<1, FlashApplyHeadResp>;
     rkeyWrap?: pb<2, FlashRkeyWrap>;
+    payload?: pb<12, FlashApplyUploadRespPayload>;
 }
 export interface FlashApplyHeadResp {
     sub?: pb<1, FlashApplyHeadSub>;
     msg?: pb<3, string>; // "success"
 }
+/** sub=100 响应 f2.f6.f1.f1 — 服务端签发的文件索引与过期参数。 */
+export interface FlashPrepareUploadFileIndex {
+    fileId?: pb<2, string>;
+    storeId?: pb<3, uint_32>;
+    uploadTime?: pb<4, uint_32>;
+    ttl?: pb<5, uint_32>;
+}
+export interface FlashPrepareUploadMsgInfoBody {
+    index?: pb<1, FlashPrepareUploadFileIndex>;
+}
+export interface FlashPrepareUploadMsgInfo {
+    msgInfoBody?: pb_repeated<1, FlashPrepareUploadMsgInfoBody>;
+}
 export interface FlashRkeyWrap {
     rkey?: pb<1, string>;
+    msgInfo?: pb<6, FlashPrepareUploadMsgInfo>;
 }
 
 // ─────────────── 0x12a9 sub=100 — prepare-upload ───────────────
@@ -419,11 +458,16 @@ export interface FlashPreparePayloadF6F3 {
     field11?: pb<11, FlashEmpty>;
     field12?: pb<12, FlashEmpty>;
 }
+/** sub=100 payload.f6.f4。 */
+export interface FlashPreparePayloadF6F4 {
+    field1?: pb<1, FlashEmpty>;
+}
 /** sub=100 payload.f6 — 嵌套 message（固定值）。 */
 export interface FlashPreparePayloadF6 {
     field1?: pb<1, FlashPreparePayloadF6F1>;
     field2?: pb<2, FlashPreparePayloadF6F2>;
     field3?: pb<3, FlashPreparePayloadF6F3>;
+    field4?: pb<4, FlashPreparePayloadF6F4>;
     field10?: pb_optional<10, uint_32>;
 }
 /** sub=100 wrapper — f2 是 varint 0（sub=103 是 fileId）。 */
