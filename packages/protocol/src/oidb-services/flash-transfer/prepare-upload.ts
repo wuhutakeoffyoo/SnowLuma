@@ -11,6 +11,14 @@ import { invokeOidb, type OidbSender } from '../../oidb-service';
 
 let seqCounter = 200;
 
+export interface PrepareUploadResult {
+    rkey: string | null;
+    fileId: string | null;
+    storeId: number | null;
+    uploadTime: number | null;
+    ttl: number | null;
+}
+
 export namespace PrepareUpload {
     export const command = 0x12a9;
     export const subCommand = 100;
@@ -24,11 +32,9 @@ export namespace PrepareUpload {
         sha1: string; // 40 hex
         /** fileset 内序号（1,2,3...），与 0x93d0 commit f6 一致。缩略图序号在主文件之后递增。 */
         fileIndex: number;
-        /** 格式码：与 commit f7 一致（mp4=2, rar/zip=4）。主文件 filesetWrap.f7 用此值；
-         *  缩略图固定 png=26/jpg=2。 */
+        /** 格式码：与 commit f7 一致（mp4=2, rar/zip=4, png/jpg=26）。 */
         formatCode: number;
-        /** 缩略图类型：undefined=主文件, 'png'=png 缩略图, 'jpg'=jpg 缩略图。
-         *  主文件下载入口需要缩略图关联才会被服务端填充，缩略图字段差异据此切换。 */
+        /** 缩略图类型：undefined=主文件, 'png'=png 封面, 'jpg'=jpg 文件预览。 */
         thumbType?: 'png' | 'jpg';
         width?: number; // 缩略图宽（主文件=0）
         height?: number; // 缩略图高（主文件=0）
@@ -36,8 +42,8 @@ export namespace PrepareUpload {
     export type Deps = OidbSender;
 
     export const serialize = (_ctx: Deps, p: Params): FlashPrepareUploadReq => {
-        // 缩略图与主文件字段差异：config.f103、FileInfo.f5.f1/f6/f7/f9、filesetWrap.f6/f7。
-        // filesetWrap.f4 统一用 fileIndex（主文件和缩略图都从 facade 传入，保证与 commit f6 一致）。
+        // 缩略图与主文件字段差异：config.f103、FileInfo.f5.f1/f6/f7/f9、payload.f2、
+        // filesetWrap.f5/f6/f7/f9。filesetWrap.f4 统一用 fileIndex（与 commit f6 对齐）。
         const isThumb = p.thumbType !== undefined;
         const isJpg = p.thumbType === 'jpg';
         return {
@@ -66,7 +72,7 @@ export namespace PrepareUpload {
                     },
                     field2: 0, // wrapper.f2=0（varint，不是 fileId）
                 },
-                field2: 1,
+                field2: isThumb ? 1 : 0,
                 field3: 0,
                 field4: 0,
                 field5: 0,
@@ -74,6 +80,7 @@ export namespace PrepareUpload {
                     field1: { field1: 0, field2: {} },
                     field2: { field3: {} },
                     field3: { field11: {}, field12: {} },
+                    field4: { field1: {} },
                     field10: 0,
                 },
                 field7: 0,
@@ -83,11 +90,11 @@ export namespace PrepareUpload {
                     uploadKey: p.filesetUuid,
                     fileUuid: p.fileUuid,
                     field4: p.fileIndex,
-                    field5: 0,
-                    field6: isThumb ? 1 : 0, // 缩略图=1, 主文件=0
-                    field7: isThumb ? (isJpg ? 2 : 26) : p.formatCode, // 主文件=formatCode(mp4=2), png缩略图=26, jpg缩略图=2
+                    field5: isThumb && !isJpg ? 1 : 0,
+                    field6: isJpg ? 1 : 0,
+                    field7: p.formatCode,
                     field8: {},
-                    field9: 1,
+                    field9: isThumb ? 0 : 1,
                     field10: 0,
                     field11: 0,
                     field12: 0,
@@ -98,17 +105,23 @@ export namespace PrepareUpload {
         };
     };
 
-    export const deserialize = (_ctx: Deps, body: FlashPrepareUploadResp): string | null => {
-        // sub-100 resp f2={f1:rkey}（正常上传，CAES/CAIS/CAQS/CAMS）。
-        // 秒传（文件已在服务端）时 f2 无 f1(rkey)，返回 null，调用方仍要 apply，
-        // 只跳过 sliceupload。
-        return body.rkeyWrap?.rkey ?? null;
+    export const deserialize = (_ctx: Deps, body: FlashPrepareUploadResp): PrepareUploadResult => {
+        // sub-100 resp f2={f1:rkey, f6:{f1:[{f1:index}]}}。
+        // 秒传时 f1(rkey) 缺失，但 f6 仍会返回服务端签发的 fileId/storeId/uploadTime/ttl。
+        const index = body.rkeyWrap?.msgInfo?.msgInfoBody?.[0]?.index;
+        return {
+            rkey: body.rkeyWrap?.rkey ?? null,
+            fileId: index?.fileId ?? null,
+            storeId: index?.storeId ?? null,
+            uploadTime: index?.uploadTime ?? null,
+            ttl: index?.ttl ?? null,
+        };
     };
 
     export const encode = (env: OidbBase<FlashPrepareUploadReq>): Uint8Array =>
         protobuf_encode<OidbBase<FlashPrepareUploadReq>>(env);
     export const decode = (bytes: Uint8Array): OidbBase<FlashPrepareUploadResp> =>
         protobuf_decode<OidbBase<FlashPrepareUploadResp>>(bytes);
-    export const invoke = (deps: Deps, params: Params): Promise<string | null> =>
+    export const invoke = (deps: Deps, params: Params): Promise<PrepareUploadResult> =>
         invokeOidb(deps, PrepareUpload, params);
 }

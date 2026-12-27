@@ -17,6 +17,9 @@ export interface FlashUploaderInfo {
     uid: string;
 }
 
+export const FLASH_DEFAULT_VALIDITY_SECONDS = 1209600;
+export const FLASH_UPLOAD_SCENE_AIO_FILE_SELECTOR = 10;
+
 export namespace ApplyFileset {
     export const command = 0x93cf;
     export const subCommand = 1;
@@ -25,8 +28,12 @@ export namespace ApplyFileset {
         fileName: string;
         origName: string;
         fileSize: number;
-        /** 文件类型码：rar=2, png/mp4=7。 */
-        typeCode: number;
+        /** 实际文件数量（写入 FileInfo.f4）；缺省 1。 */
+        fileCount?: number;
+        /** 上传场景码（PC QQ AIO 文件选择器为 10）。 */
+        typeCode?: number;
+        /** 文件集有效期（秒，默认 1209600 = 14 天）。 */
+        validitySeconds?: number;
         uploader: FlashUploaderInfo;
     }
 
@@ -37,7 +44,7 @@ export namespace ApplyFileset {
         fileInfo: {
             fileName: p.fileName,
             origName: p.origName,
-            fileType: 1,
+            fileType: p.fileCount ?? 1,
             fileSize: BigInt(p.fileSize),
             uploader: {
                 uin: p.uploader.uin,
@@ -45,12 +52,14 @@ export namespace ApplyFileset {
                 uid: p.uploader.uid,
                 field4: {},
             },
-            field16: 1,
+            field16: p.fileCount ?? 1,
             field20: 0,
             field21: 0,
+            field23: 0,
+            field24: { field2: 0, field3: '' },
         },
-        typeCode: p.typeCode,
-        field12: 1,
+        typeCode: p.typeCode ?? FLASH_UPLOAD_SCENE_AIO_FILE_SELECTOR,
+        validitySeconds: p.validitySeconds ?? FLASH_DEFAULT_VALIDITY_SECONDS,
     });
 
     export const deserialize = (_ctx: Deps, body: FlashApplyFilesetResp): FlashApplyFilesetResp =>
